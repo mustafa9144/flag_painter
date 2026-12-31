@@ -1,6 +1,5 @@
--- file: flag_painter.lua
--- Auto-paints the TARGET flag onto the middle grid.
--- Detects palette + flag image + grid dynamically (no hardcoded paths).
+-- file: flag_painter_v3.lua
+-- Direct UI updates: status/info/progress written straight to labels from run_paint.
 
 local Players = game:GetService("Players")
 local UIS     = game:GetService("UserInputService")
@@ -9,7 +8,6 @@ local VIM     = game:GetService("VirtualInputManager")
 local LP = Players.LocalPlayer
 local PG = LP:WaitForChild("PlayerGui")
 
--- ================= CONFIG / STATE =================
 local CONFIG = {
     FORCE_HORIZONTAL = false,
     AUTO_SUBMIT      = false,
@@ -18,12 +16,27 @@ local CONFIG = {
     RETRIES          = 2,
     COLOR_TOL        = 0.035,
 }
-local running  = false
-local statusTx = "idle"
-local infoTx   = ""
+local running = false
 local progress = { done = 0, total = 0 }
 
--- ================= HELPERS =================
+-- ========== UI DIRECT REFS ==========
+local UI = { statusLbl = nil, infoLbl = nil, progLbl = nil }
+
+local function set_status(s)
+    print("[FlagPainter] " .. tostring(s))
+    if UI.statusLbl then UI.statusLbl.Text = "status: " .. tostring(s) end
+end
+
+local function set_info(s)
+    if UI.infoLbl then UI.infoLbl.Text = "info: " .. tostring(s) end
+end
+
+local function set_progress(d, t)
+    progress.done, progress.total = d, t
+    if UI.progLbl then UI.progLbl.Text = string.format("%d / %d", d, t) end
+end
+
+-- ========== HELPERS ==========
 local function is_squareish(g, minS, maxS)
     if not g or not g:IsA("GuiObject") or not g.Visible then return false end
     local s = g.AbsoluteSize
@@ -72,7 +85,7 @@ local function find_label(text)
     return nil
 end
 
--- ================= PALETTE =================
+-- ========== PALETTE ==========
 local function find_palette()
     local label = find_label("FLAG COLORS")
     local panel = label and label.Parent or nil
@@ -94,7 +107,6 @@ local function find_palette()
         end
     end
 
-    -- fallback: find labels "1","2","3" and take their parents
     if #cands < 3 then
         for _, d in ipairs(PG:GetDescendants()) do
             if d:IsA("TextLabel") and d.Visible then
@@ -127,7 +139,6 @@ local function find_palette()
     end
 
     if #palette < 3 then
-        -- Ivory Coast fallback
         local fb = {
             { color = Color3.fromRGB(255, 128, 0) },
             { color = Color3.fromRGB(255, 255, 255) },
@@ -140,24 +151,22 @@ local function find_palette()
     return palette
 end
 
--- ================= GRID =================
+-- ========== GRID ==========
 local function cells_from_container(container)
     local cells = {}
-    for _, c in ipairs(container:GetChildren()) do
+    local function add(c)
         if is_squareish(c, 8, 70) then table.insert(cells, c) end
     end
+    for _, c in ipairs(container:GetChildren()) do add(c) end
     if #cells < 30 then
         cells = {}
-        for _, c in ipairs(container:GetDescendants()) do
-            if is_squareish(c, 8, 70) then table.insert(cells, c) end
-        end
+        for _, c in ipairs(container:GetDescendants()) do add(c) end
     end
     return cells
 end
 
 local function find_grid()
-    local best_container, best_cells, best_area = nil, nil, math.huge
-
+    local best_cells = nil
     for _, d in ipairs(PG:GetDescendants()) do
         if d:IsA("GuiObject") and d.Visible then
             local cnt = 0
@@ -165,33 +174,14 @@ local function find_grid()
                 if is_squareish(c, 8, 70) then cnt = cnt + 1 end
             end
             if cnt >= 30 then
-                local area = d.AbsoluteSize.X * d.AbsoluteSize.Y
-                if not best_cells or cnt > #best_cells or (cnt == #best_cells and area < best_area) then
-                    best_container, best_cells, best_area = d, cells_from_container(d), area
+                local cells = cells_from_container(d)
+                if not best_cells or #cells > #best_cells then
+                    best_cells = cells
                 end
             end
         end
     end
-
-    if not best_cells then
-        -- last resort: container with many squareish descendants
-        for _, d in ipairs(PG:GetDescendants()) do
-            if d:IsA("GuiObject") and d.Visible then
-                local cnt = 0
-                for _, c in ipairs(d:GetDescendants()) do
-                    if is_squareish(c, 8, 70) then cnt = cnt + 1 end
-                end
-                if cnt >= 30 then
-                    local area = d.AbsoluteSize.X * d.AbsoluteSize.Y
-                    if not best_cells or cnt > #best_cells then
-                        best_container, best_cells, best_area = d, cells_from_container(d), area
-                    end
-                end
-            end
-        end
-    end
-
-    return best_container, best_cells
+    return best_cells
 end
 
 local function cluster_positions(values, tol)
@@ -233,16 +223,19 @@ local function prepare_layout(cells)
         return bi
     end
 
+    local coords = {}
     for _, c in ipairs(cells) do
         local p, s = c.AbsolutePosition, c.AbsoluteSize
-        c._col = nearest_index(colCenters, p.X + s.X * 0.5)
-        c._row = nearest_index(rowCenters, p.Y + s.Y * 0.5)
+        coords[c] = {
+            col = nearest_index(colCenters, p.X + s.X * 0.5),
+            row = nearest_index(rowCenters, p.Y + s.Y * 0.5),
+        }
     end
 
-    return #colCenters, #rowCenters
+    return #colCenters, #rowCenters, coords
 end
 
--- ================= TARGET FLAG IMAGE =================
+-- ========== FLAG IMAGE ==========
 local function find_flag_image()
     local label = find_label("TARGET")
     local panel = label and label.Parent or nil
@@ -261,7 +254,7 @@ local function find_flag_image()
     return best
 end
 
--- ================= PIXEL SAMPLING =================
+-- ========== PIXEL ==========
 local gp = nil
 pcall(function()
     if type(getpixel) == "function" then gp = getpixel
@@ -290,7 +283,7 @@ local function sample_color(x, y)
     return nil
 end
 
--- ================= PATTERN =================
+-- ========== PATTERN ==========
 local function compute_pattern(flagImg, palette, nCols, nRows)
     local function nearest_pal(col)
         if not col then return nil end
@@ -381,7 +374,7 @@ local function compute_pattern(flagImg, palette, nCols, nRows)
     return pattern, orientation
 end
 
--- ================= PAINT =================
+-- ========== PAINT ==========
 local function repaint_cell(cell, palBtn, targetColor)
     if same_color(cell.BackgroundColor3, targetColor, CONFIG.COLOR_TOL) then return false end
     local before = cell.BackgroundColor3
@@ -394,54 +387,67 @@ local function repaint_cell(cell, palBtn, targetColor)
 
         if not CONFIG.VERIFY then return true end
         if same_color(cell.BackgroundColor3, targetColor, CONFIG.COLOR_TOL) then return true end
-        -- if color never changed after click, don't loop forever
         if same_color(cell.BackgroundColor3, before, 0.005) and not same_color(before, targetColor, CONFIG.COLOR_TOL) then
-            -- maybe cell uses ImageColor3
-            pcall(function() if cell.ImageColor3 then before = cell.ImageColor3; targetColor = targetColor end end)
+            pcall(function()
+                if cell.ImageColor3 then before = cell.ImageColor3 end
+            end)
         end
     end
     return false
 end
 
 local function try_auto_submit()
-    local btn = nil
     for _, d in ipairs(PG:GetDescendants()) do
         if (d:IsA("TextButton") or d:IsA("ImageButton")) and d.Visible then
             local txt = (d.Text or ""):upper()
-            if txt:find("SUBMIT", 1, true) then btn = d; break end
+            if txt:find("SUBMIT", 1, true) then
+                click_gui(d)
+                return
+            end
         end
     end
-    if btn then click_gui(btn) end
 end
 
 local function run_paint()
-    statusTx = "scanning..."
+    set_status("scanning...")
     local palette = find_palette()
-    local container, cells = find_grid()
+    local cells = find_grid()
     local flagImg = find_flag_image()
 
     if not cells or #cells < 30 then
-        statusTx = "grid not found"
+        set_status("grid not found")
         return
     end
 
-    local nCols, nRows = prepare_layout(cells)
+    local nCols, nRows, coords = prepare_layout(cells)
     if nCols < 3 or nRows < 3 then
-        statusTx = "grid layout invalid"
+        set_status("grid layout invalid")
         return
     end
 
     local pattern, orientation = compute_pattern(flagImg, palette, nCols, nRows)
-    infoTx = string.format("pal:%d cells:%d %dx%d %s", #palette, #cells, nCols, nRows, orientation)
+    set_info(string.format("pal:%d cells:%d %dx%d %s", #palette, #cells, nCols, nRows, orientation))
 
-    statusTx = "painting..."
-    progress.done = 0
-    progress.total = #cells
+    set_progress(0, #cells)
 
     local cellAt = {}
     for _, c in ipairs(cells) do
-        cellAt[c._row] = cellAt[c._row] or {}
-        cellAt[c._row][c._col] = c
+        local co = coords[c]
+        if co then
+            cellAt[co.row] = cellAt[co.row] or {}
+            cellAt[co.row][co.col] = c
+        end
+    end
+
+    local done = 0
+    local total = #cells
+
+    local function paint_cell(cell, pal)
+        if not cell then return end
+        repaint_cell(cell, pal.btn, pal.color)
+        done = done + 1
+        set_progress(done, total)
+        set_status(string.format("painting %d/%d", done, total))
     end
 
     if orientation == "vertical" then
@@ -452,11 +458,7 @@ local function run_paint()
                 local pal = palette[idx]
                 for r = 1, nRows do
                     if not running then break end
-                    local cell = cellAt[r] and cellAt[r][c]
-                    if cell then
-                        repaint_cell(cell, pal.btn, pal.color)
-                        progress.done = progress.done + 1
-                    end
+                    paint_cell(cellAt[r] and cellAt[r][c], pal)
                 end
             end
         end
@@ -468,25 +470,25 @@ local function run_paint()
                 local pal = palette[idx]
                 for c = 1, nCols do
                     if not running then break end
-                    local cell = cellAt[r] and cellAt[r][c]
-                    if cell then
-                        repaint_cell(cell, pal.btn, pal.color)
-                        progress.done = progress.done + 1
-                    end
+                    paint_cell(cellAt[r] and cellAt[r][c], pal)
                 end
             end
         end
     end
 
-    if running and CONFIG.AUTO_SUBMIT then
-        task.wait(0.2)
-        try_auto_submit()
+    if running then
+        if CONFIG.AUTO_SUBMIT then
+            task.wait(0.2)
+            try_auto_submit()
+        end
+        set_status("done")
+    else
+        set_status("stopped")
     end
-    statusTx = running and "done" or "stopped"
     running = false
 end
 
--- ================= GUI =================
+-- ========== GUI ==========
 local function build_gui()
     local old = PG:FindFirstChild("FlagPainterGui")
     if old then old:Destroy() end
@@ -586,6 +588,11 @@ local function build_gui()
     progLbl.TextXAlignment = Enum.TextXAlignment.Left
     progLbl.Text = "0 / 0"
 
+    -- ربط اللابلز المباشرة
+    UI.statusLbl = statusLbl
+    UI.infoLbl   = infoLbl
+    UI.progLbl   = progLbl
+
     local startBtn = Instance.new("TextButton", frame)
     startBtn.Size = UDim2.new(1, -24, 0, 34)
     startBtn.Position = UDim2.new(0, 12, 1, -46)
@@ -610,7 +617,7 @@ local function build_gui()
         task.spawn(function()
             local ok, err = pcall(run_paint)
             if not ok then
-                statusTx = "error: " .. tostring(err)
+                set_status("error: " .. tostring(err))
                 running = false
             end
             startBtn.Text = "PAINT"
@@ -618,14 +625,7 @@ local function build_gui()
         end)
     end)
 
-    task.spawn(function()
-        while gui.Parent do
-            statusLbl.Text = "status: " .. statusTx
-            infoLbl.Text = "info: " .. infoTx
-            progLbl.Text = string.format("%d / %d", progress.done, progress.total)
-            task.wait(0.15)
-        end
-    end)
+    return gui
 end
 
-build_gui() 
+build_gui()
